@@ -1,5 +1,5 @@
 from pydantic import BaseModel, Field
-from typing import Optional
+from typing import Optional, List
 
 
 class CustomerData(BaseModel):
@@ -23,12 +23,20 @@ class CustomerData(BaseModel):
     MonthlyCharges: float = Field(..., example=70.35)
     TotalCharges: float = Field(..., example=845.50)
 
+class FeatureContribution(BaseModel):
+    feature: str
+    value: str
+    impact: str
+    importance: float
+
 
 class PredictionResponse(BaseModel):
     churn_prediction: str          # "Yes" or "No"
     churn_probability: float       # 0.0 to 1.0
     risk_level: str                # Low / Medium / High
     message: str
+    top_factors: Optional[List[FeatureContribution]] = None 
+    llm_explanation: Optional[str] = None 
 
 
 class HealthResponse(BaseModel):

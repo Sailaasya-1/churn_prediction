@@ -1,19 +1,26 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 import joblib
 import pandas as pd
 import numpy as np
 import os
-from schemas import CustomerData, PredictionResponse, HealthResponse, RetrainResponse
+from schemas import CustomerData, PredictionResponse, HealthResponse, RetrainResponse, FeatureContribution
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import LabelEncoder
 from sklearn.metrics import roc_auc_score
+from groq import AsyncGroq
+from dotenv import load_dotenv
+load_dotenv()
+
+
 
 # App Setup 
 app = FastAPI(
     title="Customer Churn Prediction API",
-    description="Predict whether a telecom customer will churn using ML.",
+    description="Predict whether a telecom customer will churn using ML."
+                "Includes SHAP-style feature contributions and an optional "
+                "LLM-generated plain-English explanation of the prediction.",
     version="1.0.0"
 )
 
@@ -66,6 +73,81 @@ def preprocess(data: CustomerData) -> pd.DataFrame:
     return df[feature_names]
 
 
+def get_feature_contributions(X_processed: pd.DataFrame,customer_raw: CustomerData) -> list[FeatureContribution]:
+    raw_dict = customer_raw.dict()
+
+    # Works for RF/XGBoost (feature_importances_)
+    # Falls back to Logistic Regression coefficients
+    if hasattr(model, "feature_importances_"):
+        scores = model.feature_importances_
+    elif hasattr(model, "coef_"):
+        scores = np.abs(model.coef_[0])  # LR uses coefficients
+    else:
+        return []
+
+    feature_impact = []
+    for feat, score in zip(feature_names, scores):
+        val = X_processed[feat].values[0]
+        impact = "increases" if score > 0 else "decreases"
+        raw_val = str(raw_dict.get(feat, round(float(val), 2)))
+        feature_impact.append(
+            FeatureContribution(
+                feature=feat,
+                value=raw_val,
+                impact=impact,
+                importance=round(float(score), 4)
+            )
+        )
+
+    feature_impact.sort(key=lambda x: x.importance, reverse=True)
+    return feature_impact[:3]
+
+async def generate_llm_explanation(
+    customer: CustomerData,
+    prob: float,
+    risk: str,
+    top_factors: list[FeatureContribution]
+) -> str:
+    api_key = os.environ.get("GROQ_API_KEY")
+    if not api_key:
+        return "LLM explanation unavailable: GROQ_API_KEY not set."
+
+    factors_text = "\n".join(
+        f"- {f.feature} = {f.value} ({f.impact} churn risk, importance: {f.importance})"
+        for f in top_factors
+    )
+
+    prompt = f"""You are a customer retention analyst at a telecom company.
+
+A machine learning model has predicted the following for a customer:
+- Churn prediction: {"Will churn" if prob >= 0.5 else "Will NOT churn"}
+- Churn probability: {round(prob * 100, 1)}%
+- Risk level: {risk}
+
+Top 3 factors driving this prediction:
+{factors_text}
+
+Additional customer context:
+- Contract type: {customer.Contract}
+- Tenure: {customer.tenure} months
+- Monthly charges: ${customer.MonthlyCharges}
+- Internet service: {customer.InternetService}
+- Tech support: {customer.TechSupport}
+- Online security: {customer.OnlineSecurity}
+
+Write 2–3 plain-English sentences explaining WHY this customer is predicted to {"churn" if prob >= 0.5 else "stay"}.
+Be specific, reference the actual feature values, and suggest one concrete retention action.
+Do not use bullet points. Speak directly to a business stakeholder."""
+
+    client = AsyncGroq(api_key=api_key)
+    response = await client.chat.completions.create(
+        model="llama-3.3-70b-versatile",   
+        messages=[{"role": "user", "content": prompt}],
+        max_tokens=200,
+    )
+    return response.choices[0].message.content.strip()
+
+
 # Helper: Risk Level 
 def get_risk_level(prob: float) -> str:
     if prob < 0.3:
@@ -92,21 +174,31 @@ def health_check():
 
 
 @app.post("/predict", response_model=PredictionResponse, tags=["Prediction"])
-def predict_churn(customer: CustomerData):
+async def predict_churn(
+    customer: CustomerData,
+    explain: bool = Query(default=False, description="Set true for LLM explanation")
+):
     if model is None:
         raise HTTPException(status_code=503, detail="Model not loaded. Run train.py first.")
 
     try:
-        X = preprocess(customer)
-        prob = model.predict_proba(X)[0][1]
-        prediction = "Yes" if prob >= 0.5 else "No"
-        risk = get_risk_level(prob)
+        X           = preprocess(customer)
+        prob        = model.predict_proba(X)[0][1]
+        prediction  = "Yes" if prob >= 0.5 else "No"
+        risk        = get_risk_level(prob)
+        top_factors = get_feature_contributions(X, customer)
+
+        llm_explanation = None
+        if explain:
+            llm_explanation = await generate_llm_explanation(customer, prob, risk, top_factors)
 
         return PredictionResponse(
             churn_prediction=prediction,
             churn_probability=round(float(prob), 4),
             risk_level=risk,
-            message=f"Customer has a {risk.lower()} risk of churning ({round(prob*100, 1)}% probability)."
+            message=f"Customer has a {risk.lower()} risk of churning ({round(prob*100, 1)}% probability).",
+            top_factors=top_factors,
+            llm_explanation=llm_explanation,
         )
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
