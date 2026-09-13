@@ -14,7 +14,7 @@ Trains **3 models**, compares them automatically, and serves the best one.
 | XGBoost | `scale_pos_weight` for imbalance — usually wins |
 
 Training automatically picks the best model by **ROC-AUC** and saves it.  
-Expected results:
+ Results:
 ```
   Model                     ROC-AUC
   -----------------------------------
